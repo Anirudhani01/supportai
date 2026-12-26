@@ -1,0 +1,3352 @@
+# ---
+# title: SupportAI API contract (MVP)
+# owner: Technical Lead
+# status: In Review
+# version: 1.0-rc
+# last_updated: 2026-12-26
+# reviewed_by: Solution Architect (docs/reviews/phase-5-architect-review.md, APPROVE WITH CHANGES; v0.2 resolves F-01, F-02, F-05, F-06, F-10, F-12, F-15), QA Engineer (docs/reviews/phase-5-qa-review.md, APPROVE WITH CHANGES; v0.2 resolves F-02)
+# approved_by: (pending)
+# source_refs: [PRD §13, §5.3-5.4, §7, §17.3, ADR-004, ADR-013, ADR-014, ADR-016, ADR-017, ADR-019, ADR-021, BR-001..BR-170, NFR-090..NFR-110, DEC-033, DEC-044, DEC-046, DEC-061, DEC-090, DEC-092, DEC-102, DEC-104, DEC-105, DEC-107, DEC-110..DEC-112, DEC-114, DEC-118, DEC-120, DEC-121, DEC-127, DEC-140..DEC-144, DEC-148..DEC-160, DEC-161..DEC-170, docs/api/conventions.md, docs/reviews/phase-4-architect-final-review.md, docs/reviews/phase-5-architect-review.md, docs/reviews/phase-5-qa-review.md]
+# ---
+# Front matter is in comments so the file stays a valid OpenAPI document.
+# Conventions (envelope, pagination, errors, limits, rate limits, versioning) are in docs/api/conventions.md.
+# Changelog at the end of this file.
+openapi: 3.1.0
+info:
+  title: SupportAI API
+  version: 1.0.0-rc
+  summary: Multi-tenant AI customer support and helpdesk (MVP, controlled demo with fictional data only).
+  description: |
+    IN REVIEW (v1.0-rc, Phase 5 gate pending). Not yet approved. Nothing here is implemented.
+
+    Rules that apply to every operation (details in docs/api/conventions.md):
+    - Tenant authority comes from the caller's ACTIVE membership in the organization named in the path,
+      never from a body or query field (BR-001, ADR-013 R1). Body/query `organization_id` fields do not exist.
+    - "Not found" and "no access" return the identical 404 body (BR-002, ADR-013 R4, review F-12).
+      403 is used only for role denials on a resource the caller may know exists.
+    - Customer-facing operations live under `/organizations/{organization_id}/customer/...` and never return
+      internal notes, staff identity, staff-only history or staff-only timestamps (BR-060, DEC-102, DEC-140).
+      Staff operations reject a customer session with 403; customer operations reject a staff session with 403 (BR-163).
+      Exceptions (conventions.md §2): customers may GET `/categories` without `include` (P-70); notifications are open to any
+      active member. Role expectations per operation, not per path prefix, drive the generated isolation suite.
+    - Every response carries `Cache-Control: no-store` and `Pragma: no-cache` (DEC-167).
+    - Customer-family, notification and lookup response schemas are closed (`additionalProperties: false`, DEC-165).
+    - Success envelope `{data, meta}`; error envelope `{error: {code, message, details?}}`. The request id is in the
+      `X-Request-ID` response header only, so identical errors have byte-identical bodies.
+    - Field limits are BR-162; over-limit values are rejected (422), never truncated.
+  license:
+    name: Proprietary (draft)
+servers:
+  - url: /api/v1
+    description: Same-site path behind the web proxy (ADR-014). Absolute host is deployment-specific.
+security:
+  - bearerAuth: []
+tags:
+  - name: Health
+  - name: Auth
+  - name: Account
+  - name: Portal
+  - name: Invitations
+  - name: Organizations
+  - name: Members
+  - name: Categories
+  - name: Staff tickets
+  - name: Customer tickets
+  - name: Conversations
+  - name: Knowledge
+  - name: Notifications
+  - name: Analytics
+
+paths:
+  # ------------------------------------------------------------------ Health
+  /health/live:
+    get:
+      tags: [Health]
+      operationId: healthLive
+      summary: Liveness (process is up). No tenant data (US-066 AC4).
+      security: []
+      responses:
+        '200':
+          description: Alive
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HealthEnvelope'}
+  /health/ready:
+    get:
+      tags: [Health]
+      operationId: healthReady
+      summary: Readiness (DB reachable, Alembic at head, DB-role self-check passed; ADR-004, DEC-069, DEC-073(2)).
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HealthEnvelope'}
+        '503':
+          description: Not ready. Body lists failed check names only, never connection strings or SQL.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HealthEnvelope'}
+  /health/worker:
+    get:
+      tags: [Health]
+      operationId: healthWorker
+      summary: Worker heartbeat (monitoring only, DEC-068). No job payloads, no tenant data.
+      security: []
+      responses:
+        '200':
+          description: Heartbeat status
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HealthEnvelope'}
+
+  # ------------------------------------------------------------------ Auth
+  /auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerOwnerAccount
+      summary: Owner signup - creates a global account only and signs the user in (US-001, ASM-025, P-01).
+      description: |
+        Calls definer function `create_account`. No email is sent, email stays unverified (BR-159).
+        Existing email: nothing is created; 409 ACCOUNT_EXISTS (copy EXISTS_OWNER), no other account detail (BR-146, BR-153).
+        Rate limits (ADR-016): per IP 10/h progressive; per email 5/h counting only ACCOUNT_EXISTS responses (BR-158).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterOwnerRequest'}
+      responses:
+        '201':
+          description: Account created and session started. Sets the refresh cookie.
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/SetRefreshCookie'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenEnvelope'}
+        '409': {$ref: '#/components/responses/AccountExists'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Log in with the global credential (US-004, US-019, ADR-014).
+      description: |
+        Wrong email, wrong password, soft-locked account (NFR-091) and, when `portal_workspace` is given, an INACTIVE
+        customer membership in that workspace (US-019 AC3, DEC-090) all return the identical 401 AUTH_FAILED
+        (copy LOGIN_FAIL). No session is created in any of those cases. Dummy-hash timing parity (DEC-048).
+        A user with no membership in `portal_workspace` logs in normally (Join is offered, US-019 AC2).
+        Staff routing after login uses GET /organizations (1 / 2+ / 0 active staff memberships, BR-164).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginRequest'}
+      responses:
+        '200':
+          description: Session started. Sets the refresh cookie.
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/SetRefreshCookie'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenEnvelope'}
+        '401': {$ref: '#/components/responses/AuthFailed'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshSession
+      summary: Rotate the refresh token and issue a new access token (ADR-014; reuse detection revokes the family).
+      security:
+        - refreshCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfHeader'
+      responses:
+        '200':
+          description: New access token; rotated refresh cookie.
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/SetRefreshCookie'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Revoke the current session and clear the cookie (US-005). Idempotent.
+      security:
+        - refreshCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfHeader'
+      responses:
+        '204':
+          description: Logged out (also when the session was already gone).
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/ClearRefreshCookie'}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
+  /auth/password-reset/request:
+    post:
+      tags: [Auth]
+      operationId: requestPasswordReset
+      summary: Request a reset link (US-008). Identical response whether or not the email exists (NFR-097).
+      description: |
+        Always 202 with the same body and a uniform response time; enqueues `reset_request` only. The worker calls
+        `issue_reset_token(email, …)` and sends only to the address it returns (DEC-075). Per account 3/h (NFR-096)
+        is enforced silently (still 202). Per IP 10/h returns 429 RATE_LIMITED.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EmailOnlyRequest'}
+      responses:
+        '202':
+          description: Accepted (copy RESET_SENT).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AcceptedEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /auth/password-reset/confirm:
+    post:
+      tags: [Auth]
+      operationId: confirmPasswordReset
+      summary: Set a new password with the reset token (US-009). Token in the body, never the URL query (DEC-069).
+      description: |
+        Calls `reset_password`. Revokes all sessions (NFR-098), marks the email verified (BR-159), clears the soft lock.
+        Does not sign the user in (A15 confirmation page). Used, expired, invalidated and never-issued tokens return
+        the identical 400 RESET_TOKEN_INVALID (copy RESET_INVALID). Rate limit (Architect F-09, approved DEC-170): per IP 10 per hour,
+        progressively stricter after repeated failures like the other source keys; no account key (the token is the secret);
+        429 RATE_LIMITED without Retry-After.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResetConfirmRequest'}
+      responses:
+        '204': {description: Password changed.}
+        '400': {$ref: '#/components/responses/ResetTokenInvalid'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+
+  # ------------------------------------------------------------------ Account (own profile)
+  /users/me:
+    get:
+      tags: [Account]
+      operationId: getMe
+      summary: Own profile (US-010 AC1). Email is read-only. The verified flag is never returned here (P-71).
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+    patch:
+      tags: [Account]
+      operationId: updateMe
+      summary: Update own name (US-010 AC2-4, AC9). Any other field is rejected (422 rule not_allowed).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateMeRequest'}
+      responses:
+        '200':
+          description: Updated profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /users/me/password:
+    post:
+      tags: [Account]
+      operationId: changeOwnPassword
+      summary: Change own password (US-010 AC5-8, NFR-101).
+      description: |
+        DEC-076 (mandatory): the APPLICATION verifies `current_password` against the stored Argon2id hash BEFORE calling
+        `change_own_password(new_hash)`; the database cannot perform this check (RSK-035). Revokes all OTHER sessions
+        (ADR-014). Wrong current password → 400 CURRENT_PASSWORD_INVALID and no DB call. Throttle: 10 wrong-current-password failures per
+        account per hour → 429 (identity, no Retry-After); not counted toward the NFR-091 login soft lock (DEC-149, approved DEC-170).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangePasswordRequest'}
+      responses:
+        '204': {description: Password changed.}
+        '400': {$ref: '#/components/responses/CurrentPasswordInvalid'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+
+  # ------------------------------------------------------------------ Portal (pre-membership flows by workspace name)
+  /portal/{workspace_name}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceName'
+    get:
+      tags: [Portal]
+      operationId: getPortal
+      summary: Public portal lookup (US-017 AC1-2, P-11). Returns only id and name via `portal_org_by_workspace`.
+      security: []
+      responses:
+        '200':
+          description: Portal organization
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PortalEnvelope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /portal/{workspace_name}/context:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceName'
+    get:
+      tags: [Portal]
+      operationId: getPortalContext
+      summary: The logged-in caller's relationship to this portal (US-017 AC3-4, AC6-7, BR-163).
+      description: |
+        `state` is one of: `customer` (active customer membership), `staff_of_organization` (active owner/admin/agent here,
+        A06-S, no Join), `no_membership` (none, OR an inactive/pending membership: R5 treats them as none; a Join attempt then
+        fails with the generic JOIN_FAILED, DEC-090). Returns only the caller's own relationship.
+      responses:
+        '200':
+          description: Relationship
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PortalContextEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /portal/{workspace_name}/register:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceName'
+    post:
+      tags: [Portal]
+      operationId: registerCustomer
+      summary: Customer registration at the portal (US-018, P-03). New email only; signs the customer in.
+      description: |
+        Calls `register_customer(workspace, …)`; role fixed to customer inside the function. The organization comes only
+        from the path workspace (US-018 AC4). Existing email (including one with an inactive membership here): nothing
+        created, 409 ACCOUNT_EXISTS (copy EXISTS_CUSTOMER). Same limits as owner signup (shared IP counter, ADR-016).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterCustomerRequest'}
+      responses:
+        '201':
+          description: Account and customer membership created; session started.
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/SetRefreshCookie'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PortalTokenEnvelope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/AccountExists'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /portal/{workspace_name}/join:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceName'
+    post:
+      tags: [Portal]
+      operationId: joinWorkspace
+      summary: '"Join this workspace" for the authenticated account (US-067, P-65). No body.'
+      description: |
+        Calls `join_workspace(workspace)` (session-validated, DEC-075). Creates an ACTIVE customer membership for the session
+        user only. Any failure (already a member, inactive membership, staff of this org (BR-163), suspended org) returns
+        the identical 409 JOIN_FAILED (copy JOIN_FAIL). Limits: per account 5/h, per IP 30/h (ADR-016).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              maxProperties: 0
+      responses:
+        '201':
+          description: Joined as customer.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PortalEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/JoinFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+
+  # ------------------------------------------------------------------ Invitations (token holder flows; token in body)
+  /invitations/lookup:
+    post:
+      tags: [Invitations]
+      operationId: lookupInvitation
+      summary: Check an invitation token and learn which path applies (US-007, US-068, DEC-085, ASM-027).
+      description: |
+        Calls `find_invitation`. Pre-authentication the response carries NO organization name and NO email.
+        - `path=new_account`: A11 flow (send code → verify → set password).
+        - `path=existing_account` and caller not authenticated: A12 (log in). This discloses that the email has an account
+          (accepted, DEC-029, BR-151).
+        - `path=existing_account`, authenticated as the invited account: `account_match=true`, `organization_name`, and
+          `email_verification_required` (own flag only; DEC-150, approved DEC-170; answers design F-10).
+        - authenticated as another account: `account_match=false`, nothing else.
+        Invalid, used, revoked, superseded, expired and never-issued tokens: identical 400 INVITATION_INVALID (copy LINK_INVALID).
+        Rate limit per IP 10/h.
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InvitationTokenRequest'}
+      responses:
+        '200':
+          description: Token valid
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InvitationLookupEnvelope'}
+        '400': {$ref: '#/components/responses/InvitationInvalid'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /invitations/verification-code:
+    post:
+      tags: [Invitations]
+      operationId: sendInvitationCode
+      summary: Send a 6-digit code to the INVITED address (explicit user action only, DEC-085). Enqueues `send_verification_code`.
+      description: |
+        new_account path: allowed without a session. existing_account path: only when authenticated as the invited account and
+        its email is unverified (US-068 AC11); otherwise 403 INVITATION_ACCOUNT_MISMATCH. The worker issues the code via
+        `issue_invitation_code` and sends only to `invited_email` (DEC-075). A new send invalidates the previous code.
+        3 sends per invitation per hour (counted inside the function); per IP 10/h. Never returns the code or the address.
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InvitationTokenRequest'}
+      responses:
+        '202':
+          description: Code send accepted.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AcceptedEnvelope'}
+        '400': {$ref: '#/components/responses/InvitationInvalid'}
+        '403': {$ref: '#/components/responses/InvitationAccountMismatch'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /invitations/verification-code/verify:
+    post:
+      tags: [Invitations]
+      operationId: verifyInvitationCode
+      summary: Verify the emailed code (US-007 AC1c, US-068 AC11).
+      description: |
+        new_account path → `verify_invitation_code` (purpose new_account); response now reveals `organization_name` and
+        `invited_name` (A11 step 3). existing_account path (session required, invited account) → `verify_account_email`
+        (purpose existing_account); sets the account's verified flag; no credential change.
+        Wrong, expired, used, invalidated (5th failure) codes → identical 400 CODE_INVALID. Per IP 10 attempts/h.
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VerifyCodeRequest'}
+      responses:
+        '200':
+          description: Code accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VerifyCodeEnvelope'}
+        '400': {$ref: '#/components/responses/CodeOrInvitationInvalid'}
+        '403': {$ref: '#/components/responses/InvitationAccountMismatch'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /invitations/complete:
+    post:
+      tags: [Invitations]
+      operationId: completeInvitedSignup
+      summary: Set the password and create the agent account (new_account path, code already verified; US-007 AC1, AC1f-g).
+      description: |
+        Calls `complete_invited_signup(token, name, hash)`; the name is the admin-typed `invited_name` (BR-161). No session is
+        started; the client goes to login with the returned email pre-filled (A11 success, F-08). If the invited email now has
+        an account → 409 INVITATION_REQUIRES_LOGIN and no password is set (US-007 AC5, AC7). Not verified yet or invalid → 400
+        INVITATION_INVALID (identical to an invalid link, US-007 AC1a).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompleteInvitationRequest'}
+      responses:
+        '201':
+          description: Account created and agent membership active.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CompleteInvitationEnvelope'}
+        '400': {$ref: '#/components/responses/InvitationInvalid'}
+        '409': {$ref: '#/components/responses/InvitationRequiresLogin'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+  /invitations/accept:
+    post:
+      tags: [Invitations]
+      operationId: acceptInvitation
+      summary: Existing account accepts an agent invitation (US-068 AC2-16). Never touches credentials.
+      description: |
+        Calls `accept_invitation(token)` (session-validated). Errors: another account → 403 INVITATION_ACCOUNT_MISMATCH
+        (no email shown); unverified email → 409 EMAIL_VERIFICATION_REQUIRED (verify step, A13); a membership already exists
+        in that org → 409 MEMBERSHIP_EXISTS (BR-160); invalid link → 400 INVITATION_INVALID. Per account 5/h, per IP 10/h.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InvitationTokenRequest'}
+      responses:
+        '200':
+          description: Accepted; membership active.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkspaceEnvelope'}
+        '400': {$ref: '#/components/responses/InvitationInvalid'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/InvitationAccountMismatch'}
+        '409': {$ref: '#/components/responses/AcceptConflict'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+
+  # ------------------------------------------------------------------ Organizations
+  /organizations:
+    get:
+      tags: [Organizations]
+      operationId: listMyWorkspaces
+      summary: The caller's ACTIVE staff memberships, for login routing and the chooser (US-004 AC1, AC7, BR-164).
+      description: |
+        Customer, pending and inactive memberships are never listed. An empty list is the neutral "No workspace available"
+        state, identical for every cause (BR-164).
+      responses:
+        '200':
+          description: Workspaces (not paginated; one entry per active staff membership)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkspaceListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+    post:
+      tags: [Organizations]
+      operationId: createOrganization
+      summary: Create an organization; the caller becomes its owner (US-002, P-02). Calls `create_organization`.
+      description: Creates org, counter, owner membership and the four seed categories in one transaction (BR-010).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateOrganizationRequest'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrganizationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '409': {$ref: '#/components/responses/WorkspaceNameTaken'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Organizations]
+      operationId: getOrganization
+      summary: Organization settings (owner, admin; P-11/P-12). Includes support_info (stored only, DEC-115).
+      responses:
+        '200':
+          description: Organization
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrganizationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Organizations]
+      operationId: updateOrganization
+      summary: Update name and support information (US-011). `workspace_name` is immutable (422 rule immutable, BR-011).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateOrganizationRequest'}
+      responses:
+        '200':
+          description: Updated
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OrganizationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/StaleResource'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/setup-status:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Organizations]
+      operationId: getSetupStatus
+      summary: Setup checklist (US-003, P-21; owner, admin). Step 2 counts only active role=agent (DEC-111); step 3 = a live article exists.
+      responses:
+        '200':
+          description: Checklist
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SetupStatusEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ------------------------------------------------------------------ Members and invitations (admin side)
+  /organizations/{organization_id}/members:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Members]
+      operationId: listMembers
+      summary: Members list (US-013, P-16; owner, admin). Fixed order role, status, name. Queried through memberships (review F-11).
+      parameters:
+        - name: role
+          in: query
+          schema: {$ref: '#/components/schemas/Role'}
+        - name: status
+          in: query
+          schema: {$ref: '#/components/schemas/MembershipStatus'}
+        - name: q
+          in: query
+          description: Case-insensitive substring of name or email; pending rows match invited_name / invited_email (BR-161, BR-169).
+          schema: {type: string, minLength: 1, maxLength: 254}
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Members page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MemberListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    post:
+      tags: [Members]
+      operationId: inviteAgent
+      summary: Create a pending AGENT membership and a one-time invitation link (US-012, P-14; owner, admin).
+      description: |
+        The response is identical for a new and an existing email (US-012 AC6). The link is returned ONLY here and in
+        re-issue (ASM-037), built as `{APP_ORIGIN}/invite/{token}` (token in the path, ASM-026). `expires_at` comes from the
+        configured value (NFR-094, DEC-127); the UI derives its copy from it. Errors: 409 INVITE_DUP_MEMBER / INVITE_DUP_PENDING
+        (BR-160). Throttle: invite create + re-issue 30 per admin membership per hour, 429 with Retry-After (DEC-149, approved DEC-170).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InviteAgentRequest'}
+      responses:
+        '201':
+          description: Pending membership and link
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InvitationIssuedEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/InviteDuplicate'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedOperational'}
+  /organizations/{organization_id}/members/{membership_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/MembershipId'
+    patch:
+      tags: [Members]
+      operationId: updateMember
+      summary: Change role OR status of a member (US-014, US-015, US-016; P-17, P-18, P-19). Exactly one field per request.
+      description: |
+        `role` (owner only; staff roles only; customer↔staff → 409 ROLE_CHANGE_NOT_ALLOWED, BR-032).
+        `status` = inactive (deactivate) or active (reactivate an INACTIVE membership only; a pending row → 409 MEMBER_STATE_CHANGED,
+        BR-031). Admins act on agents and customers only; nobody acts on their own row → 403 FORBIDDEN.
+        Last active owner → 409 LAST_OWNER. Deactivating staff runs the T-08 sweep in the same transaction (open, unassigned,
+        NOT-08 per ticket) and returns `requeued_ticket_count`. Every change writes an audit row (AUD-02).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateMemberRequest'}
+      responses:
+        '200':
+          description: Updated member
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MemberUpdateEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/MemberConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/members/{membership_id}/deactivation-preview:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/MembershipId'
+    get:
+      tags: [Members]
+      operationId: getDeactivationPreview
+      summary: Number of tickets that would return to the queue (ASM-035, review F-10; owner, admin).
+      responses:
+        '200':
+          description: Preview
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeactivationPreviewEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/members/{membership_id}/invitation/reissue:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/MembershipId'
+    post:
+      tags: [Members]
+      operationId: reissueInvitation
+      summary: Re-issue the link for a PENDING membership; the previous link stops working (US-012 AC7-8, BR-144).
+      description: Resets the invitation-key code limits (DEC-052 anti-lockout). Not pending → 409 INVITE_NOT_PENDING.
+      responses:
+        '201':
+          description: New link (shown once)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InvitationIssuedEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/InviteNotPending'}
+        '429': {$ref: '#/components/responses/RateLimitedOperational'}
+  /organizations/{organization_id}/members/{membership_id}/invitation/revoke:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/MembershipId'
+    post:
+      tags: [Members]
+      operationId: revokeInvitation
+      summary: Revoke the open link; the membership stays pending (US-012 AC12, AC17). No open link → 409 INVITE_NOT_PENDING.
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MemberEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/InviteNotPending'}
+  /organizations/{organization_id}/assignable-staff:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Members]
+      operationId: listAssignableStaff
+      summary: Active owners, admins and agents for the Assign dialog (ASM-033; owner, admin only - agents never, P-16).
+      responses:
+        '200':
+          description: Staff (not paginated; ordered by name)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffRefListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/staff/customer-lookup:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    post:
+      tags: [Members]
+      operationId: lookupCustomerByEmail
+      summary: Exact-email customer lookup for staff ticket creation (US-035 AC7-10, BR-165, DEC-104, DEC-143).
+      description: |
+        Email in the body only. One query joining memberships (this org, role customer, status active) to users on normalised
+        email. Every miss (no account, other org, inactive, staff) → the identical 404 CUSTOMER_NOT_FOUND. Every call writes
+        `audit_logs` (`customer_lookup`, email HMAC, hit flag). Throttle per staff membership and per org with the generic
+        429: 20 lookups per staff membership per hour and 200 per organization per hour (DEC-149, approved DEC-170); a throttled
+        call returns 429, not the lookup result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EmailOnlyRequest'}
+      responses:
+        '200':
+          description: Active customer of this organization
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerLookupEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/CustomerNotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/RateLimitedIdentity'}
+
+  # ------------------------------------------------------------------ Categories
+  /organizations/{organization_id}/categories:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Categories]
+      operationId: listCategories
+      summary: Category list (P-70, any active member). Alphabetical, case-insensitive; not paginated (DEC-154).
+      parameters:
+        - name: include
+          in: query
+          description: '`usage` adds ticket and article counts (owner, admin only; agents and customers get 403). Without it, any active member incl. customers may list (P-70).'
+          schema: {type: string, enum: [usage]}
+      responses:
+        '200':
+          description: Categories
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CategoryListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [Categories]
+      operationId: createCategory
+      summary: Create a category (US-069, P-69; owner, admin). Name unique per org, case-insensitive.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CategoryNameRequest'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CategoryEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CategoryNameTaken'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/categories/{category_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/CategoryId'
+    patch:
+      tags: [Categories]
+      operationId: renameCategory
+      summary: Rename (uniqueness check excludes itself).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CategoryNameRequest'}
+      responses:
+        '200':
+          description: Renamed
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CategoryEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CategoryConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    delete:
+      tags: [Categories]
+      operationId: deleteCategory
+      summary: Delete an unused category; never the last one (BR-056). 409 CATEGORY_IN_USE or CATEGORY_LAST.
+      responses:
+        '204': {description: Deleted}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CategoryConflict'}
+
+  # ------------------------------------------------------------------ Staff tickets
+  /organizations/{organization_id}/tickets:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Staff tickets]
+      operationId: listTicketsStaff
+      summary: Staff ticket list within the viewer's scope (US-038..US-040, BR-047, BR-052, P-35, P-36).
+      description: |
+        Agents see only tickets assigned to them plus unassigned tickets; `scope=all` from an agent means that visible set.
+        `assignee=<uuid>` is accepted from owner/admin only (agents → 403). Search matches reference and subject only, never
+        message text. Every result is in the caller's org.
+      parameters:
+        - name: scope
+          in: query
+          schema: {type: string, enum: [all, assigned_to_me, unassigned], default: all}
+        - name: status
+          in: query
+          description: Comma-separated statuses, or `active` (all except resolved and closed, BR-110, ASM-034).
+          schema: {type: string, maxLength: 120, examples: ['active', 'assigned,in_progress']}
+        - name: priority
+          in: query
+          description: Comma-separated priorities.
+          schema: {type: string, maxLength: 40}
+        - name: assignee
+          in: query
+          description: '`me`, `unassigned`, or a membership UUID (owner/admin only).'
+          schema: {type: string, maxLength: 36}
+        - name: category_id
+          in: query
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/TicketSearch'
+        - name: sort
+          in: query
+          description: Field with optional `-` for descending. Ties broken by id. Priority order urgent > high > medium > low.
+          schema: {type: string, enum: [updated_at, -updated_at, created_at, -created_at, priority, -priority], default: -updated_at}
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Tickets page with total
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    post:
+      tags: [Staff tickets]
+      operationId: createTicketStaff
+      summary: Staff create a ticket for an existing active customer (US-035, BR-053, P-34; owner, admin, agent).
+      description: |
+        404 has two bodies: NOT_FOUND when the caller has no active membership in the path org (BR-002), and
+        CUSTOMER_NOT_FOUND when the org is the caller's but the customer membership fails re-validation (review F-15).
+        Takes `customer_membership_id` from the lookup and re-validates it (same org, role customer, active); any failure
+        → the identical 404 CUSTOMER_NOT_FOUND (DEC-143). Status open, unassigned, priority medium. NOT-07 to active staff
+        except the creator. `assignee`/`status`/`priority` fields are not accepted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateTicketStaffRequest'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFoundOrCustomerNotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/tickets/{ticket_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags: [Staff tickets]
+      operationId: getTicketStaff
+      summary: Staff ticket detail (P-35). Includes customer name, email and is_active (DEC-104, DEC-107) and allowed actions.
+      description: |
+        `customer.is_active` exists ONLY on this DTO (review F-08, BR-167), never on lists, lookup or customer DTOs.
+        `allowed_status_targets` and `allowed_actions` are computed by the server from BR-041 and the viewer's role, so the
+        UI never guesses the transition table. A ticket outside the viewer's scope → 404.
+      responses:
+        '200':
+          description: Ticket
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Staff tickets]
+      operationId: updateTicketDetails
+      summary: Change priority and/or category (US-044, BR-048, P-44; assignee, admin, owner). Subject and description are immutable.
+      description: Each change writes a staff-only history event (DEC-105). Closed tickets → 409 TICKET_STATE_CHANGED.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateTicketDetailsRequest'}
+      responses:
+        '200':
+          description: Updated
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/TicketConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/tickets/{ticket_id}/take:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    post:
+      tags: [Staff tickets]
+      operationId: takeTicket
+      summary: Agent self-assigns an unassigned ticket (US-042, BR-046, T-01). No notification for self-assignment.
+      description: |
+        Conditional UPDATE (`assigned_membership_id IS NULL AND status='open'`); 0 rows → 409 TAKE_CONFLICT, which never names
+        the other assignee. Owners and admins may also take (P-39 via P-38).
+      responses:
+        '200':
+          description: Taken
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/TakeConflict'}
+  /organizations/{organization_id}/tickets/{ticket_id}/assign:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    post:
+      tags: [Staff tickets]
+      operationId: assignTicket
+      summary: Assign (T-01) or reassign (T-09) to an active staff member (US-041, BR-045, P-38; owner, admin).
+      description: |
+        Assignee row locked FOR SHARE and re-checked active (data-model). Ineligible assignee → 409 ASSIGNEE_INELIGIBLE;
+        resolved/closed or a changed state → 409 TICKET_STATE_CHANGED. NOT-01 to the new assignee unless it is the actor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AssignRequest'}
+      responses:
+        '200':
+          description: Assigned
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/AssignConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/tickets/{ticket_id}/status:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    post:
+      tags: [Staff tickets]
+      operationId: changeTicketStatus
+      summary: Status transition T-02..T-06 per BR-041 (US-043, US-046, P-41, P-43; assignee, admin, owner).
+      description: |
+        `from_status` is a precondition: if the ticket is no longer in it → 409 TICKET_STATE_CHANGED (STATUS_REJECTED).
+        A target not allowed from the current status → 409 TRANSITION_NOT_ALLOWED with `details.allowed_targets`.
+        Reopen is NOT a status: use /reopen. `open` is never a valid target here (T-07/T-08 only). No notification.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/StatusChangeRequest'}
+      responses:
+        '200':
+          description: Status changed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/TransitionConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/tickets/{ticket_id}/reopen:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    post:
+      tags: [Staff tickets]
+      operationId: reopenTicketStaff
+      summary: Reopen a resolved ticket (T-07, BR-042; previous assignee, admin, owner).
+      description: |
+        Result `in_progress` with the previous assignee if still active, else `open` unassigned with NOT-08 to all active staff.
+        Closed → 409 TICKET_STATE_CHANGED. The response says which outcome (REOPEN_OK_ASSIGNED / REOPEN_OK_QUEUE).
+      responses:
+        '200':
+          description: Reopened
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/TicketConflict'}
+  /organizations/{organization_id}/tickets/{ticket_id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags: [Staff tickets]
+      operationId: listTicketMessagesStaff
+      summary: Staff thread incl. internal notes (P-48, P-49). Cursor paging, chronological (US-053).
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Messages page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffMessageListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    post:
+      tags: [Staff tickets]
+      operationId: postTicketMessageStaff
+      summary: Public reply (US-049) or internal note (US-051). Visibility is explicit and required (BR-062).
+      description: |
+        Public: not on resolved/closed → 409 TICKET_NOT_ACCEPTING_REPLIES; NOT-02 to the customer (also when the customer is
+        inactive, DEC-107). Note: allowed on resolved, not on closed → 409 TICKET_NOT_ACCEPTING_NOTES; no notification.
+        Agent on an untaken unassigned ticket → 403 TAKE_REQUIRED.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/StaffMessageRequest'}
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffMessageEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/ForbiddenOrTakeRequired'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/MessageConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/tickets/{ticket_id}/history:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags: [Staff tickets]
+      operationId: listTicketHistoryStaff
+      summary: Full history incl. assignment, priority and category events (US-047, DEC-105, P-37). Read-only.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: History page (chronological)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffHistoryListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/tickets/{ticket_id}/conversation:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags: [Staff tickets]
+      operationId: getLinkedConversationStaff
+      summary: The AI conversation linked to this ticket, loaded when the tab opens (US-048, BR-063, P-50). No source chips (DEC-124).
+      description: Ticket without a linked conversation → 404 (the UI hides the tab when `conversation_id` is null).
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Conversation transcript page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffConversationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ------------------------------------------------------------------ Customer tickets
+  /organizations/{organization_id}/customer/tickets:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Customer tickets]
+      operationId: listTicketsCustomer
+      summary: The customer's own tickets (US-037, US-040, P-33). "Last updated" = customer_activity_at (DEC-140).
+      parameters:
+        - name: status
+          in: query
+          description: Comma-separated statuses, or `active`.
+          schema: {type: string, maxLength: 120}
+        - $ref: '#/components/parameters/TicketSearch'
+        - name: sort
+          in: query
+          schema: {type: string, enum: [last_updated, -last_updated, created_at, -created_at], default: -last_updated}
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Tickets page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerTicketListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    post:
+      tags: [Customer tickets]
+      operationId: createTicketCustomer
+      summary: Customer creates a ticket (US-034). Category required; no priority field; priority medium.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateTicketCustomerRequest'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/customer/tickets/{ticket_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags: [Customer tickets]
+      operationId: getTicketCustomer
+      summary: Customer ticket detail (US-037 AC2). No assignee, priority, staff identity, internal data or updated_at.
+      responses:
+        '200':
+          description: Ticket
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/customer/tickets/{ticket_id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags: [Customer tickets]
+      operationId: listTicketMessagesCustomer
+      summary: Public messages only; counts and paging exclude notes (US-052, US-053 AC3, review F-09).
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Messages page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerMessageListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [Customer tickets]
+      operationId: postTicketMessageCustomer
+      summary: Customer reply (US-050). Always public; a `visibility` field is rejected (422 not_allowed).
+      description: waiting_for_customer → in_progress (T-04, system). NOT-06 to the assignee. Resolved/closed → 409 TICKET_NOT_ACCEPTING_REPLIES.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CustomerMessageRequest'}
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerMessageEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/MessageConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/customer/tickets/{ticket_id}/history:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags: [Customer tickets]
+      operationId: listTicketHistoryCustomer
+      summary: Customer-visible events only (created; status changes T-02..T-07 incl. T-04 and reopen) with no actor (BR-049, DEC-164).
+      description: |
+        Status changes caused by assignment (T-01 take/assign, T-09 reassign) or system requeue (T-08) are stored as assignment
+        events with customer_visible=false; they never appear here and never change `last_updated` (DEC-164, DEC-140).
+        The ticket DTO still shows the current status.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: History page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerHistoryListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/customer/tickets/{ticket_id}/reopen:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    post:
+      tags: [Customer tickets]
+      operationId: reopenTicketCustomer
+      summary: Customer reopens their own resolved ticket (US-045, P-42). Response shows only the new status.
+      responses:
+        '200':
+          description: Reopened
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/TicketConflict'}
+  /organizations/{organization_id}/customer/tickets/{ticket_id}/feedback:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/TicketId'
+    post:
+      tags: [Customer tickets]
+      operationId: submitFeedback
+      summary: Rate a resolved ticket 1-5 with an optional comment (US-059, BR-100, P-51). One per ticket.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FeedbackRequest'}
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FeedbackEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/FeedbackConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+
+  # ------------------------------------------------------------------ Conversations (customer AI chat)
+  /organizations/{organization_id}/customer/conversations:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Conversations]
+      operationId: listConversations
+      summary: The customer's own conversations, newest activity first (US-020 AC2). `resumable` marks the one to resume.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Conversations page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConversationListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [Conversations]
+      operationId: startConversation
+      summary: Start a new conversation (US-020 AC1). No body.
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConversationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/customer/conversations/{conversation_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ConversationId'
+    get:
+      tags: [Conversations]
+      operationId: getConversation
+      summary: Own conversation summary incl. status and linked ticket reference (US-024 AC5).
+      responses:
+        '200':
+          description: Conversation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConversationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/customer/conversations/{conversation_id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ConversationId'
+    get:
+      tags: [Conversations]
+      operationId: listConversationMessages
+      summary: Transcript with sources (cursor paging, US-053 AC4). Deleted cited article → source `available=false`, no title (DEC-118).
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Messages page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChatMessageListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [Conversations]
+      operationId: sendChatMessage
+      summary: Send a message and get the assistant's reply synchronously (US-021..US-023, ai-rag-design T1-T3).
+      description: |
+        The customer message is committed first (T1, never lost). The assistant result is one of `answer` (grounded, with
+        sources), `cannot_verify` (offer escalation), `fallback` (provider failure, offer ticket, never auto-create).
+        Escalated conversation → 409 CONVERSATION_ESCALATED with `details.ticket_id` (the client posts to the ticket instead,
+        US-024 AC7). Confirmed conversation → 409 CONVERSATION_CLOSED. Chat limits (ADR-016): 429 CHAT_RATE_LIMITED with
+        Retry-After (DEC-152, DEC-168). Throttled messages (DEC-161, approved DEC-170): the limit is checked before any write;
+        over the limit no message row is written, no AI call is made, and the client keeps the text in the input box (copy
+        CHAT_THROTTLE). BR-072 "message stored" applies only to an accepted message whose provider call fails.
+        Over-limit message (BR-162, 4,000) → 422, not stored, no provider call.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatMessageRequest'}
+      responses:
+        '201':
+          description: Customer message stored and assistant result
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChatExchangeEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConversationConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+        '429': {$ref: '#/components/responses/ChatRateLimited'}
+  /organizations/{organization_id}/customer/conversations/{conversation_id}/confirm-resolution:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ConversationId'
+    post:
+      tags: [Conversations]
+      operationId: confirmResolution
+      summary: '"This answered my question." (US-025, AI-13, P-31). Idempotent: a repeat returns 200 with no new record.'
+      description: Requires at least one assistant `answer` in the conversation; escalated → 409 CONVERSATION_ESCALATED.
+      responses:
+        '200':
+          description: Conversation resolved by AI
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConversationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConversationConflict'}
+  /organizations/{organization_id}/customer/conversations/{conversation_id}/escalate:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ConversationId'
+    post:
+      tags: [Conversations]
+      operationId: escalateConversation
+      summary: '"Talk to a human": create the linked ticket (US-024, BR-075, P-32). Works when the AI is down (NFR-034).'
+      description: |
+        One ticket per conversation (UNIQUE conversation_id): a repeat returns 200 with the existing ticket, never a second
+        ticket. Subject/description are pre-filled by the client and editable; category required, no default (DEC-034).
+        Confirmed conversation → 409 CONVERSATION_CLOSED. NOT-07 to active staff.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateTicketCustomerRequest'}
+      responses:
+        '201':
+          description: Ticket created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerTicketEnvelope'}
+        '200':
+          description: Already escalated; existing ticket returned
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CustomerTicketEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConversationConflict'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+
+  # ------------------------------------------------------------------ Knowledge
+  /organizations/{organization_id}/knowledge/articles:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Knowledge]
+      operationId: listArticles
+      summary: Article list with derived state (US-071, DEC-142, P-26; owner, admin). Content is not included.
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive substring of the title.
+          schema: {type: string, minLength: 1, maxLength: 200}
+        - name: status
+          in: query
+          description: Derived state filter (same CASE expression as the `state` field, DEC-142).
+          schema: {$ref: '#/components/schemas/ArticleState'}
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Articles page (ordered by updated_at desc, id)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    post:
+      tags: [Knowledge]
+      operationId: createArticle
+      summary: Create a draft (US-028). Category optional; must belong to the org.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateArticleRequest'}
+      responses:
+        '201':
+          description: Draft created
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+  /organizations/{organization_id}/knowledge/articles/{article_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ArticleId'
+    get:
+      tags: [Knowledge]
+      operationId: getArticle
+      summary: Article with content and derived state.
+      responses:
+        '200':
+          description: Article
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Knowledge]
+      operationId: updateArticle
+      summary: Edit title, content, category (US-028 AC2). Saving a published article starts re-indexing (DEC-071, DEC-112).
+      description: While effectively indexing → 409 ARTICLE_INDEXING (ART_BUSY). Stale If-Match → 409 STALE_RESOURCE (ART_STALE).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateArticleRequest'}
+      responses:
+        '200':
+          description: Saved
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ArticleConflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+    delete:
+      tags: [Knowledge]
+      operationId: deleteArticle
+      summary: Permanent delete incl. chunks (US-032); allowed while indexing (DEC-112). Past citations show "Source no longer available" (DEC-118).
+      responses:
+        '204': {description: Deleted}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/knowledge/articles/{article_id}/publish:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      tags: [Knowledge]
+      operationId: publishArticle
+      summary: Start indexing (async, DEC-045). Returns 202 with state `indexing`. Also used for a Draft with publish_failed (DEC-142).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202':
+          description: Indexing started
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ArticleConflict'}
+  /organizations/{organization_id}/knowledge/articles/{article_id}/unpublish:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      tags: [Knowledge]
+      operationId: unpublishArticle
+      summary: Published or not_live → draft; clears the failure state (DEC-142). Chunks no longer retrievable.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Unpublished
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ArticleConflict'}
+  /organizations/{organization_id}/knowledge/articles/{article_id}/archive:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      tags: [Knowledge]
+      operationId: archiveArticle
+      summary: Archive (kept, never retrieved; US-029 AC2). Not while indexing.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Archived
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ArticleConflict'}
+  /organizations/{organization_id}/knowledge/articles/{article_id}/restore:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      tags: [Knowledge]
+      operationId: restoreArticle
+      summary: Restore an ARCHIVED article as a draft; never indexes (US-029 AC5-7, BR-168, P-72). Other states → 409 ARTICLE_STATE_CONFLICT.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Restored as draft
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ArticleConflict'}
+  /organizations/{organization_id}/knowledge/articles/{article_id}/retry-indexing:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/ArticleId'
+    post:
+      tags: [Knowledge]
+      operationId: retryArticleIndexing
+      summary: Retry indexing for a not_live article only (DEC-142). New indexing generation (DEC-112).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '202':
+          description: Indexing started again
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ArticleConflict'}
+  /organizations/{organization_id}/knowledge/upload:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    post:
+      tags: [Knowledge]
+      operationId: uploadDocument
+      summary: Upload PDF/TXT (≤ 5,242,880 bytes) → new draft titled from the file name (US-030, ADR-010, DEC-065).
+      description: |
+        Streamed size check before parsing; type by magic bytes and extension; PDF parsed in a subprocess (30 s, ~512 MB).
+        The original file is never stored (BR-084). Limits per admin 20/h, per org 50/day (ADR-016).
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: {$ref: '#/components/schemas/UploadRequest'}
+      responses:
+        '201':
+          description: Draft created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ArticleEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/UploadTooLarge'}
+        '415': {$ref: '#/components/responses/UploadTypeNotSupported'}
+        '422': {$ref: '#/components/responses/UploadUnprocessable'}
+        '429': {$ref: '#/components/responses/RateLimitedOperational'}
+
+  # ------------------------------------------------------------------ Notifications
+  /organizations/{organization_id}/notifications:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Notifications]
+      operationId: listNotifications
+      summary: Own notifications in this org, newest first (US-058, P-54). Fixed page size 25 in the UI; max 100.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Notifications page; meta includes unread_count
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationListEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/notifications/summary:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Notifications]
+      operationId: getNotificationSummary
+      summary: 30 s poll - unread count plus the 5 latest (DEC-141, DEC-121). Single count source for bell and N01.
+      responses:
+        '200':
+          description: Summary
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationSummaryEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/notifications/mark-all-read:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    post:
+      tags: [Notifications]
+      operationId: markAllNotificationsRead
+      summary: Mark all OWN unread notifications in this org read (US-058 AC5-7, BR-170, review F-15). Idempotent.
+      responses:
+        '200':
+          description: Done; returns unread_count 0
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UnreadCountEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/notifications/{notification_id}:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+      - $ref: '#/components/parameters/NotificationId'
+    patch:
+      tags: [Notifications]
+      operationId: markNotificationRead
+      summary: Mark one own notification read (US-058 AC2-3). Another user's or org's id → 404. Idempotent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MarkReadRequest'}
+      responses:
+        '200':
+          description: Updated notification
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationFailed'}
+
+  # ------------------------------------------------------------------ Analytics (DEC-144; replaces PRD analytics/overview)
+  /organizations/{organization_id}/analytics/tickets:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Analytics]
+      operationId: getTicketAnalytics
+      summary: Ticket bucket counts per BR-110, all-time (US-060, ANA-01). Owner, admin; agent/customer of this org 403 (DEC-162); other org 404.
+      responses:
+        '200':
+          description: Counts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TicketAnalyticsEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/analytics/conversations:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Analytics]
+      operationId: getConversationAnalytics
+      summary: Resolved by AI vs escalated to a human per BR-111 (US-061, ANA-05). Owner, admin; agent/customer of this org 403 (DEC-162); other org 404.
+      responses:
+        '200':
+          description: Counts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConversationAnalyticsEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /organizations/{organization_id}/analytics/satisfaction:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    get:
+      tags: [Analytics]
+      operationId: getSatisfactionAnalytics
+      summary: Ratings per star 1-5 only (US-062, ANA-06, BR-112, ASM-039). Comments never returned. Owner, admin; agent/customer of this org 403 (DEC-162); other org 404.
+      responses:
+        '200':
+          description: Counts
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SatisfactionAnalyticsEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 15-minute HS256 access token held in SPA memory only (ADR-014). Claims sub, sid, iat, exp, kid, typ; no org or role.
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: sa_refresh
+      description: Opaque refresh token; HttpOnly, Secure, SameSite=Strict, Path=/api/v1/auth (ADR-014, DEC-067).
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-SupportAI-CSRF
+      description: Must be `1` on cookie endpoints, together with an allow-listed Origin (ADR-014).
+
+  headers:
+    SetRefreshCookie:
+      description: '`sa_refresh=<opaque>; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth`'
+      schema: {type: string}
+    ClearRefreshCookie:
+      description: Expires the `sa_refresh` cookie.
+      schema: {type: string}
+    ETag:
+      description: Weak validator of the resource version (conventions.md §7). Send back in If-Match.
+      schema: {type: string}
+    RetryAfter:
+      description: Seconds to wait. Only on operational limits (chat, upload, invitations), never on identity endpoints (DEC-152).
+      schema: {type: integer, minimum: 1}
+    RequestId:
+      description: Correlation id (also in logs). Never in the error body.
+      schema: {type: string}
+    CacheControl:
+      description: 'Always `no-store` on every /api/v1 response (DEC-167), together with `Pragma: no-cache`. Set once in middleware.'
+      schema: {type: string, const: no-store}
+
+  parameters:
+    OrganizationId:
+      name: organization_id
+      in: path
+      required: true
+      description: Names the target organization only. Authority = the caller's active membership in it (ADR-013 R1).
+      schema: {type: string, format: uuid}
+    MembershipId:
+      name: membership_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    TicketId:
+      name: ticket_id
+      in: path
+      required: true
+      description: Ticket UUID (never the SUP- reference; review F-17).
+      schema: {type: string, format: uuid}
+    CategoryId:
+      name: category_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    ConversationId:
+      name: conversation_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    ArticleId:
+      name: article_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    NotificationId:
+      name: notification_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    WorkspaceName:
+      name: workspace_name
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[a-z0-9-]{3,40}$'}
+    Page:
+      name: page
+      in: query
+      schema: {type: integer, minimum: 1, default: 1}
+    PageSize:
+      name: page_size
+      in: query
+      description: Default 25, maximum 100 (DEC-046). Above the maximum → 422.
+      schema: {type: integer, minimum: 1, maximum: 100, default: 25}
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from `meta.next_cursor` / `meta.prev_cursor`. Absent = first page (oldest first).
+      schema: {type: string, maxLength: 200}
+    Limit:
+      name: limit
+      in: query
+      description: Default 25, maximum 100.
+      schema: {type: integer, minimum: 1, maximum: 100, default: 25}
+    TicketSearch:
+      name: q
+      in: query
+      description: Matches the reference (e.g. SUP-000118 or 118) exactly, or a case-insensitive substring of the subject (DEC-154).
+      schema: {type: string, minLength: 1, maxLength: 100}
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: ETag from the last read. Mismatch → 409 STALE_RESOURCE. Optional; the UI always sends it (DEC-151).
+      schema: {type: string}
+    CsrfHeader:
+      name: X-SupportAI-CSRF
+      in: header
+      required: true
+      schema: {type: string, const: '1'}
+
+  responses:
+    Unauthenticated:
+      description: Missing, invalid or expired access token, or revoked session. Code UNAUTHENTICATED.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    Forbidden:
+      description: Role denial on a resource the caller may know exists. Code FORBIDDEN (copy MEM_FORBIDDEN where shown).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    ForbiddenOrTakeRequired:
+      description: FORBIDDEN, or TAKE_REQUIRED (agent must take an unassigned ticket first, BR-062).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    NotFound:
+      description: Identical body for "does not exist", "other tenant" and "not visible to you" (BR-002). Code NOT_FOUND.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+          example: {error: {code: NOT_FOUND, message: Not found.}}
+    ValidationFailed:
+      description: Code VALIDATION_FAILED with per-field rule and limit (conventions.md §6).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    StaleResource:
+      description: If-Match mismatch. Code STALE_RESOURCE.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    RateLimitedIdentity:
+      description: Identity/anti-enumeration throttle. Code RATE_LIMITED, one generic body, NO Retry-After (DEC-152).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+          example: {error: {code: RATE_LIMITED, message: Too many attempts. Please wait a while and try again.}}
+    RateLimitedOperational:
+      description: Operational throttle. Code RATE_LIMITED with Retry-After.
+      headers:
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    ChatRateLimited:
+      description: Code CHAT_RATE_LIMITED (copy CHAT_THROTTLE) with Retry-After.
+      headers:
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    CsrfRejected:
+      description: Missing CSRF header or Origin not allow-listed. Code CSRF_REJECTED.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    AuthFailed:
+      description: Code AUTH_FAILED (copy LOGIN_FAIL), identical for every cause (NFR-099, DEC-090).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    AccountExists:
+      description: Code ACCOUNT_EXISTS (copy EXISTS_OWNER or EXISTS_CUSTOMER). Nothing else about the account (BR-154).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    ResetTokenInvalid:
+      description: Code RESET_TOKEN_INVALID (copy RESET_INVALID), identical for every cause.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    CurrentPasswordInvalid:
+      description: Code CURRENT_PASSWORD_INVALID (copy PW_CURRENT_WRONG).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    JoinFailed:
+      description: Code JOIN_FAILED (copy JOIN_FAIL), identical for every cause.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    InvitationInvalid:
+      description: Code INVITATION_INVALID (copy LINK_INVALID), identical for every cause.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    CodeOrInvitationInvalid:
+      description: CODE_INVALID (copy CODE_INVALID) or INVITATION_INVALID.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    InvitationAccountMismatch:
+      description: Code INVITATION_ACCOUNT_MISMATCH. No invited email in the body.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    InvitationRequiresLogin:
+      description: Code INVITATION_REQUIRES_LOGIN (the invited email now has an account; A12).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    AcceptConflict:
+      description: EMAIL_VERIFICATION_REQUIRED or MEMBERSHIP_EXISTS.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    WorkspaceNameTaken:
+      description: Code WORKSPACE_NAME_TAKEN.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    InviteDuplicate:
+      description: INVITE_DUP_MEMBER or INVITE_DUP_PENDING (BR-160); message names only the caller's org.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    InviteNotPending:
+      description: Code INVITE_NOT_PENDING.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    MemberConflict:
+      description: LAST_OWNER, ROLE_CHANGE_NOT_ALLOWED, MEMBER_STATE_CHANGED or STALE_RESOURCE.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    CustomerNotFound:
+      description: Code CUSTOMER_NOT_FOUND, identical for every cause (BR-165).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    NotFoundOrCustomerNotFound:
+      description: NOT_FOUND (no active membership in the path org) or CUSTOMER_NOT_FOUND (customer re-validation failed, DEC-143).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    CategoryNameTaken:
+      description: Code CATEGORY_NAME_TAKEN (copy CAT_DUP).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    CategoryConflict:
+      description: CATEGORY_NAME_TAKEN, CATEGORY_IN_USE, CATEGORY_LAST or STALE_RESOURCE.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    TicketConflict:
+      description: TICKET_STATE_CHANGED or STALE_RESOURCE.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    TakeConflict:
+      description: Code TAKE_CONFLICT; never names the other assignee.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    AssignConflict:
+      description: ASSIGNEE_INELIGIBLE or TICKET_STATE_CHANGED.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    TransitionConflict:
+      description: TICKET_STATE_CHANGED or TRANSITION_NOT_ALLOWED (details.allowed_targets).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    MessageConflict:
+      description: TICKET_NOT_ACCEPTING_REPLIES or TICKET_NOT_ACCEPTING_NOTES.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    FeedbackConflict:
+      description: FEEDBACK_EXISTS or FEEDBACK_NOT_ALLOWED (ticket not resolved).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    ConversationConflict:
+      description: CONVERSATION_ESCALATED (details.ticket_id) or CONVERSATION_CLOSED or CONVERSATION_NOT_ANSWERED.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    ArticleConflict:
+      description: ARTICLE_INDEXING (copy ART_BUSY), ARTICLE_STATE_CONFLICT or STALE_RESOURCE (copy ART_STALE).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    PayloadTooLarge:
+      description: Code PAYLOAD_TOO_LARGE (request body above the endpoint limit; caps per conventions.md §12, DEC-149 approved DEC-170).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    UploadTooLarge:
+      description: Code UPLOAD_TOO_LARGE (copy UP_BIG); nothing stored.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    UploadTypeNotSupported:
+      description: Code UPLOAD_TYPE_NOT_SUPPORTED (copy UP_TYPE); includes extension/signature mismatch.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    UploadUnprocessable:
+      description: UPLOAD_NO_TEXT (copy UP_SCANNED) or UPLOAD_UNREADABLE (copy UP_UNREADABLE; encrypted, damaged, timeout, too complex).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+
+  schemas:
+    # ---------- envelopes and primitives
+    Meta:
+      type: object
+      additionalProperties: true
+      description: Empty object unless a list or summary adds fields.
+    PageMeta:
+      type: object
+      required: [page, page_size, total, total_pages]
+      properties:
+        page: {type: integer, minimum: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
+        total_pages: {type: integer, minimum: 0}
+    CursorMeta:
+      type: object
+      required: [limit, total, next_cursor, prev_cursor]
+      properties:
+        limit: {type: integer}
+        total: {type: integer, minimum: 0, description: Count of items visible to the caller (customers - public only).}
+        next_cursor: {type: [string, 'null']}
+        prev_cursor: {type: [string, 'null']}
+    Error:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      properties:
+        code: {$ref: '#/components/schemas/ErrorCode'}
+        message:
+          type: string
+          description: Developer-facing English default. The UI shows the copy key mapped from `code` (conventions.md §5).
+        details:
+          type: object
+          additionalProperties: false
+          properties:
+            fields:
+              type: array
+              items: {$ref: '#/components/schemas/FieldError'}
+            allowed_targets:
+              type: array
+              items: {$ref: '#/components/schemas/TicketStatus'}
+            ticket_id: {type: string, format: uuid}
+    FieldError:
+      type: object
+      required: [field, rule]
+      properties:
+        field: {type: string, description: JSON pointer-like path, e.g. `subject`.}
+        rule:
+          type: string
+          enum: [required, too_short, too_long, invalid_format, invalid_value, not_allowed, immutable, reserved,
+                 password_too_short, password_too_long, password_common, page_size_exceeded]
+        limit: {type: integer, description: The BR-162 / NFR-090 limit the rule refers to.}
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error: {$ref: '#/components/schemas/Error'}
+    ErrorCode:
+      type: string
+      enum: [UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, VALIDATION_FAILED, STALE_RESOURCE, RATE_LIMITED, CSRF_REJECTED,
+             PAYLOAD_TOO_LARGE, SERVICE_UNAVAILABLE, INTERNAL_ERROR,
+             AUTH_FAILED, ACCOUNT_EXISTS, RESET_TOKEN_INVALID, CURRENT_PASSWORD_INVALID, JOIN_FAILED,
+             INVITATION_INVALID, CODE_INVALID, INVITATION_ACCOUNT_MISMATCH, INVITATION_REQUIRES_LOGIN,
+             EMAIL_VERIFICATION_REQUIRED, MEMBERSHIP_EXISTS, WORKSPACE_NAME_TAKEN,
+             INVITE_DUP_MEMBER, INVITE_DUP_PENDING, INVITE_NOT_PENDING, LAST_OWNER, ROLE_CHANGE_NOT_ALLOWED,
+             MEMBER_STATE_CHANGED, CUSTOMER_NOT_FOUND, CATEGORY_NAME_TAKEN, CATEGORY_IN_USE, CATEGORY_LAST,
+             TAKE_CONFLICT, TAKE_REQUIRED, ASSIGNEE_INELIGIBLE, TICKET_STATE_CHANGED, TRANSITION_NOT_ALLOWED,
+             TICKET_NOT_ACCEPTING_REPLIES, TICKET_NOT_ACCEPTING_NOTES, FEEDBACK_EXISTS, FEEDBACK_NOT_ALLOWED,
+             CONVERSATION_ESCALATED, CONVERSATION_CLOSED, CONVERSATION_NOT_ANSWERED, CHAT_RATE_LIMITED,
+             ARTICLE_INDEXING, ARTICLE_STATE_CONFLICT, UPLOAD_TOO_LARGE, UPLOAD_TYPE_NOT_SUPPORTED, UPLOAD_NO_TEXT,
+             UPLOAD_UNREADABLE]
+    AcceptedEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [accepted]
+          properties:
+            accepted: {type: boolean, const: true}
+        meta: {$ref: '#/components/schemas/Meta'}
+    Timestamp:
+      type: string
+      format: date-time
+      description: ISO 8601 UTC with `Z` (NFR-042).
+    Uuid:
+      type: string
+      format: uuid
+
+    # ---------- BR-162 / NFR-090 field types (lengths in code points after trimming)
+    PersonName: {type: string, minLength: 1, maxLength: 100}
+    OrganizationName: {type: string, minLength: 1, maxLength: 100}
+    SupportInfo: {type: [string, 'null'], maxLength: 2000}
+    CategoryName: {type: string, minLength: 1, maxLength: 50}
+    ArticleTitle: {type: string, minLength: 1, maxLength: 200}
+    ArticleContent: {type: string, minLength: 1, maxLength: 10485760}
+    TicketSubject: {type: string, minLength: 1, maxLength: 200}
+    TicketDescription: {type: string, minLength: 1, maxLength: 10000}
+    MessageBody: {type: string, minLength: 1, maxLength: 10000}
+    ChatBody: {type: string, minLength: 1, maxLength: 4000}
+    FeedbackComment: {type: [string, 'null'], maxLength: 2000}
+    Email: {type: string, format: email, maxLength: 254}
+    Password:
+      type: string
+      minLength: 12
+      maxLength: 128
+      writeOnly: true
+      description: NFR-090 - 12 to 128 characters, any printable Unicode incl. spaces, no composition rules, common-password list check, never truncated.
+    WorkspaceNameValue:
+      type: string
+      pattern: '^[a-z0-9-]{3,40}$'
+      description: Lowercase letters, digits, hyphens; 3-40; not reserved (DEC-047); immutable.
+
+    # ---------- enums
+    Role: {type: string, enum: [owner, admin, agent, customer]}
+    StaffRole: {type: string, enum: [owner, admin, agent]}
+    MembershipStatus: {type: string, enum: [pending, active, inactive]}
+    TicketStatus: {type: string, enum: [open, assigned, in_progress, waiting_for_customer, resolved, closed]}
+    Priority: {type: string, enum: [low, medium, high, urgent]}
+    ArticleState: {type: string, enum: [draft, indexing, published, not_live, archived]}
+    NotificationType: {type: string, enum: [ticket_assigned, staff_public_reply, customer_reply, new_unassigned_ticket, ticket_requeued]}
+    ConversationStatus: {type: string, enum: [active, escalated, resolved_by_ai]}
+
+    # ---------- health
+    HealthEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [status]
+          properties:
+            status: {type: string, enum: [ok, degraded, fail]}
+            checks:
+              type: object
+              additionalProperties: {type: string, enum: [ok, fail]}
+            workers:
+              type: array
+              items:
+                type: object
+                properties:
+                  mode: {type: string, enum: [embedded, separate]}
+                  last_seen_at: {$ref: '#/components/schemas/Timestamp'}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- auth and account
+    RegisterOwnerRequest:
+      type: object
+      required: [name, email, password]
+      additionalProperties: false
+      properties:
+        name: {$ref: '#/components/schemas/PersonName'}
+        email: {$ref: '#/components/schemas/Email'}
+        password: {$ref: '#/components/schemas/Password'}
+    RegisterCustomerRequest:
+      $ref: '#/components/schemas/RegisterOwnerRequest'
+    LoginRequest:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email: {type: string, maxLength: 254}
+        password: {type: string, maxLength: 128, writeOnly: true}
+        portal_workspace:
+          type: string
+          pattern: '^[a-z0-9-]{3,40}$'
+          description: Set by the portal login screen (A09) so an inactive customer membership there fails as AUTH_FAILED (DEC-090).
+    EmailOnlyRequest:
+      type: object
+      required: [email]
+      additionalProperties: false
+      properties:
+        email: {$ref: '#/components/schemas/Email'}
+    ResetConfirmRequest:
+      type: object
+      required: [token, new_password]
+      additionalProperties: false
+      properties:
+        token: {type: string, minLength: 20, maxLength: 128, writeOnly: true}
+        new_password: {$ref: '#/components/schemas/Password'}
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      additionalProperties: false
+      properties:
+        current_password: {type: string, maxLength: 128, writeOnly: true}
+        new_password: {$ref: '#/components/schemas/Password'}
+    UpdateMeRequest:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {$ref: '#/components/schemas/PersonName'}
+    User:
+      type: object
+      required: [id, name, email]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        name: {type: string}
+        email: {type: string}
+    UserEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/User'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    Token:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token: {type: string}
+        token_type: {type: string, const: Bearer}
+        expires_in: {type: integer, description: Seconds (900).}
+        user: {$ref: '#/components/schemas/User'}
+    TokenEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Token'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    PortalTokenEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          allOf:
+            - $ref: '#/components/schemas/Token'
+            - type: object
+              required: [organization_id]
+              properties:
+                organization_id: {$ref: '#/components/schemas/Uuid'}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- portal
+    Portal:
+      type: object
+      required: [organization_id, name, workspace_name]
+      properties:
+        organization_id: {$ref: '#/components/schemas/Uuid'}
+        name: {type: string}
+        workspace_name: {type: string}
+    PortalEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Portal'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    PortalContextEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [state]
+          properties:
+            state: {type: string, enum: [customer, staff_of_organization, no_membership]}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- invitations
+    InvitationTokenRequest:
+      type: object
+      required: [token]
+      additionalProperties: false
+      properties:
+        token: {type: string, minLength: 20, maxLength: 128, writeOnly: true}
+    VerifyCodeRequest:
+      type: object
+      required: [token, code]
+      additionalProperties: false
+      properties:
+        token: {type: string, minLength: 20, maxLength: 128, writeOnly: true}
+        code: {type: string, pattern: '^[0-9]{6}$', writeOnly: true}
+    CompleteInvitationRequest:
+      type: object
+      required: [token, password]
+      additionalProperties: false
+      properties:
+        token: {type: string, minLength: 20, maxLength: 128, writeOnly: true}
+        password: {$ref: '#/components/schemas/Password'}
+    InvitationLookupEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [path]
+          properties:
+            path: {type: string, enum: [new_account, existing_account]}
+            account_match:
+              type: [boolean, 'null']
+              description: Only when authenticated and path=existing_account.
+            organization_name:
+              type: [string, 'null']
+              description: Only when account_match=true. Never pre-authentication (DEC-085, ASM-027).
+            email_verification_required:
+              type: [boolean, 'null']
+              description: Own flag, only when account_match=true (DEC-150, approved DEC-170). Absent (null) for anonymous callers, other accounts and admins; tests assert that absence. A13 still handles 409 EMAIL_VERIFICATION_REQUIRED from accept as a defensive path.
+        meta: {$ref: '#/components/schemas/Meta'}
+    VerifyCodeEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [verified]
+          properties:
+            verified: {type: boolean, const: true}
+            organization_name: {type: [string, 'null'], description: new_account path only.}
+            invited_name: {type: [string, 'null'], description: new_account path only (A11 step 3).}
+        meta: {$ref: '#/components/schemas/Meta'}
+    CompleteInvitationEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [email]
+          properties:
+            email: {type: string, description: The invited (now verified) address, for login pre-fill.}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- organizations
+    CreateOrganizationRequest:
+      type: object
+      required: [name, workspace_name]
+      additionalProperties: false
+      properties:
+        name: {$ref: '#/components/schemas/OrganizationName'}
+        workspace_name: {$ref: '#/components/schemas/WorkspaceNameValue'}
+    UpdateOrganizationRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        name: {$ref: '#/components/schemas/OrganizationName'}
+        support_info: {$ref: '#/components/schemas/SupportInfo'}
+    Organization:
+      type: object
+      required: [id, name, workspace_name, portal_path, support_info, my_role]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        name: {type: string}
+        workspace_name: {type: string}
+        portal_path: {type: string, examples: ['/w/acme-support']}
+        support_info: {type: [string, 'null']}
+        my_role: {$ref: '#/components/schemas/StaffRole'}
+    OrganizationEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Organization'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    Workspace:
+      type: object
+      required: [organization_id, name, workspace_name, role]
+      properties:
+        organization_id: {$ref: '#/components/schemas/Uuid'}
+        name: {type: string}
+        workspace_name: {type: string}
+        role: {$ref: '#/components/schemas/StaffRole'}
+    WorkspaceEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Workspace'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    WorkspaceListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/Workspace'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    SetupStatusEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [support_info_saved, active_agent, live_article, ready]
+          properties:
+            support_info_saved: {type: boolean}
+            active_agent: {type: boolean}
+            live_article: {type: boolean}
+            ready: {type: boolean}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- members
+    InviteAgentRequest:
+      type: object
+      required: [name, email]
+      additionalProperties: false
+      properties:
+        name: {$ref: '#/components/schemas/PersonName'}
+        email: {$ref: '#/components/schemas/Email'}
+    UpdateMemberRequest:
+      type: object
+      additionalProperties: false
+      oneOf:
+        - required: [role]
+        - required: [status]
+      properties:
+        role: {$ref: '#/components/schemas/StaffRole'}
+        status: {type: string, enum: [active, inactive]}
+    InvitationState:
+      type: object
+      required: [state, expires_at]
+      description: Never the link or token (ASM-035).
+      properties:
+        state: {type: string, enum: [open, expired, revoked]}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+    Member:
+      type: object
+      required: [membership_id, role, status, name, email, is_self, invitation, created_at]
+      properties:
+        membership_id: {$ref: '#/components/schemas/Uuid'}
+        role: {$ref: '#/components/schemas/Role'}
+        status: {$ref: '#/components/schemas/MembershipStatus'}
+        name: {type: string, description: Account name; for pending rows the admin-typed name (BR-161).}
+        email: {type: string, description: Account email; for pending rows the invited email.}
+        is_self: {type: boolean}
+        invitation:
+          oneOf:
+            - $ref: '#/components/schemas/InvitationState'
+            - type: 'null'
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    MemberEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Member'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    MemberUpdateEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          allOf:
+            - $ref: '#/components/schemas/Member'
+            - type: object
+              properties:
+                requeued_ticket_count: {type: integer, minimum: 0, description: Present after staff deactivation (copy DEACT_REQUEUE).}
+        meta: {$ref: '#/components/schemas/Meta'}
+    MemberListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/Member'}
+        meta: {$ref: '#/components/schemas/PageMeta'}
+    InvitationIssuedEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [member, link, expires_at]
+          properties:
+            member: {$ref: '#/components/schemas/Member'}
+            link: {type: string, description: Returned only in this response; never stored or logged in plaintext.}
+            expires_at: {$ref: '#/components/schemas/Timestamp'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    DeactivationPreviewEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [tickets_to_requeue]
+          properties:
+            tickets_to_requeue: {type: integer, minimum: 0}
+        meta: {$ref: '#/components/schemas/Meta'}
+    StaffRef:
+      type: object
+      required: [membership_id, name, role]
+      properties:
+        membership_id: {$ref: '#/components/schemas/Uuid'}
+        name: {type: string}
+        role: {$ref: '#/components/schemas/StaffRole'}
+    StaffRefListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/StaffRef'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    CustomerLookupEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [customer_membership_id, name, email]
+          properties:
+            customer_membership_id: {$ref: '#/components/schemas/Uuid'}
+            name: {type: string}
+            email: {type: string}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- categories
+    CategoryNameRequest:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {$ref: '#/components/schemas/CategoryName'}
+    Category:
+      type: object
+      required: [id, name]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        name: {type: string}
+        usage:
+          type: [object, 'null']
+          description: Only with include=usage (owner, admin).
+          properties:
+            tickets: {type: integer, minimum: 0}
+            articles: {type: integer, minimum: 0}
+    CategoryRef:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        name: {type: string}
+    CategoryEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Category'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    CategoryListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/Category'}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- staff tickets
+    CreateTicketStaffRequest:
+      type: object
+      required: [customer_membership_id, subject, description, category_id]
+      additionalProperties: false
+      properties:
+        customer_membership_id: {$ref: '#/components/schemas/Uuid'}
+        subject: {$ref: '#/components/schemas/TicketSubject'}
+        description: {$ref: '#/components/schemas/TicketDescription'}
+        category_id: {$ref: '#/components/schemas/Uuid'}
+    UpdateTicketDetailsRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        priority: {$ref: '#/components/schemas/Priority'}
+        category_id: {$ref: '#/components/schemas/Uuid'}
+    AssignRequest:
+      type: object
+      required: [assignee_membership_id]
+      additionalProperties: false
+      properties:
+        assignee_membership_id: {$ref: '#/components/schemas/Uuid'}
+    StatusChangeRequest:
+      type: object
+      required: [from_status, to_status]
+      additionalProperties: false
+      properties:
+        from_status: {$ref: '#/components/schemas/TicketStatus'}
+        to_status:
+          type: string
+          enum: [in_progress, waiting_for_customer, resolved, closed]
+    StaffTicketSummary:
+      type: object
+      required: [id, reference, subject, status, priority, category, customer, assignee, created_at, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        reference: {type: string, examples: ['SUP-000123']}
+        subject: {type: string}
+        status: {$ref: '#/components/schemas/TicketStatus'}
+        priority: {$ref: '#/components/schemas/Priority'}
+        category: {$ref: '#/components/schemas/CategoryRef'}
+        customer:
+          type: object
+          required: [membership_id, name]
+          description: No is_active on lists (BR-167).
+          properties:
+            membership_id: {$ref: '#/components/schemas/Uuid'}
+            name: {type: string}
+        assignee:
+          oneOf:
+            - $ref: '#/components/schemas/StaffRef'
+            - type: 'null'
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+    StaffTicket:
+      allOf:
+        - $ref: '#/components/schemas/StaffTicketSummary'
+        - type: object
+          required: [description, customer_detail, conversation_id, allowed_status_targets, allowed_actions]
+          properties:
+            description: {type: string}
+            customer_detail:
+              type: object
+              required: [name, email, is_active]
+              description: DEC-104, DEC-107. Staff ticket detail only.
+              properties:
+                name: {type: string}
+                email: {type: string}
+                is_active: {type: boolean}
+            conversation_id: {type: [string, 'null'], format: uuid}
+            resolved_at: {type: [string, 'null'], format: date-time}
+            closed_at: {type: [string, 'null'], format: date-time}
+            reopen_outcome:
+              type: [string, 'null']
+              enum: [returned_to_assignee, returned_to_queue, null]
+              description: Only in the reopen response.
+            allowed_status_targets:
+              type: array
+              items: {$ref: '#/components/schemas/TicketStatus'}
+            allowed_actions:
+              type: object
+              required: [take, assign, reply_public, add_note, edit_details, reopen]
+              properties:
+                take: {type: boolean}
+                assign: {type: boolean}
+                reply_public: {type: boolean}
+                add_note: {type: boolean}
+                edit_details: {type: boolean}
+                reopen: {type: boolean}
+    StaffTicketEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/StaffTicket'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    StaffTicketListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/StaffTicketSummary'}
+        meta: {$ref: '#/components/schemas/PageMeta'}
+    StaffMessageRequest:
+      type: object
+      required: [visibility, body]
+      additionalProperties: false
+      properties:
+        visibility: {type: string, enum: [public, internal]}
+        body: {$ref: '#/components/schemas/MessageBody'}
+    StaffMessage:
+      type: object
+      required: [id, visibility, body, author, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        visibility: {type: string, enum: [public, internal]}
+        body: {type: string}
+        author:
+          type: object
+          required: [kind, membership_id, name]
+          properties:
+            kind: {type: string, enum: [staff, customer]}
+            membership_id: {$ref: '#/components/schemas/Uuid'}
+            name: {type: string}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    StaffMessageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/StaffMessage'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    StaffMessageListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/StaffMessage'}
+        meta: {$ref: '#/components/schemas/CursorMeta'}
+    StaffHistoryEvent:
+      type: object
+      required: [id, event_type, actor, old_value, new_value, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        event_type:
+          type: string
+          enum: [created, assigned, self_assigned, reassigned, unassigned_system, status_changed, reopened, priority_changed, category_changed]
+        actor:
+          description: null = system (T-04 customer-reply transition is attributed to the customer; T-08 is system).
+          oneOf:
+            - type: object
+              required: [membership_id, name]
+              properties:
+                membership_id: {$ref: '#/components/schemas/Uuid'}
+                name: {type: string}
+            - type: 'null'
+        old_value: {type: [object, 'null'], additionalProperties: true}
+        new_value: {type: [object, 'null'], additionalProperties: true}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    StaffHistoryListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/StaffHistoryEvent'}
+        meta: {$ref: '#/components/schemas/CursorMeta'}
+    StaffConversationEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [conversation_id, status, messages]
+          properties:
+            conversation_id: {$ref: '#/components/schemas/Uuid'}
+            status: {$ref: '#/components/schemas/ConversationStatus'}
+            messages:
+              type: array
+              items:
+                type: object
+                required: [id, sender, content, created_at]
+                properties:
+                  id: {$ref: '#/components/schemas/Uuid'}
+                  sender: {type: string, enum: [customer, assistant, system_fallback]}
+                  content: {type: string}
+                  created_at: {$ref: '#/components/schemas/Timestamp'}
+        meta: {$ref: '#/components/schemas/CursorMeta'}
+
+    # ---------- customer tickets
+    CreateTicketCustomerRequest:
+      type: object
+      required: [subject, description, category_id]
+      additionalProperties: false
+      properties:
+        subject: {$ref: '#/components/schemas/TicketSubject'}
+        description: {$ref: '#/components/schemas/TicketDescription'}
+        category_id: {$ref: '#/components/schemas/Uuid'}
+    CustomerTicket:
+      type: object
+      additionalProperties: false
+      required: [id, reference, subject, status, category, last_updated, created_at]
+      description: No assignee, priority, staff identity, updated_at or inactive state (BR-049, DEC-102, DEC-140, BR-167). Closed schema (DEC-165); the isolation suite also asserts recursively that customer and notification responses never contain updated_at, priority, assignee, visibility, actor, is_active, internal, a staff author object or a staff membership id.
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        reference: {type: string}
+        subject: {type: string}
+        description: {type: string, description: Detail responses only.}
+        status: {$ref: '#/components/schemas/TicketStatus'}
+        category: {$ref: '#/components/schemas/CategoryRef'}
+        conversation_id: {type: [string, 'null'], format: uuid}
+        last_updated: {$ref: '#/components/schemas/Timestamp'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        feedback:
+          description: Detail only. The customer's own rating (P-52).
+          oneOf:
+            - $ref: '#/components/schemas/Feedback'
+            - type: 'null'
+        can_rate: {type: boolean, description: Detail only. True when resolved and no feedback yet.}
+        can_reopen: {type: boolean, description: Detail only.}
+        can_reply: {type: boolean, description: Detail only.}
+    CustomerTicketEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/CustomerTicket'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    CustomerTicketListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/CustomerTicket'}
+        meta: {$ref: '#/components/schemas/PageMeta'}
+    CustomerMessageRequest:
+      type: object
+      required: [body]
+      additionalProperties: false
+      properties:
+        body: {$ref: '#/components/schemas/MessageBody'}
+    CustomerMessage:
+      type: object
+      additionalProperties: false
+      required: [id, author_kind, body, created_at]
+      description: No membership id, name or avatar of staff (DEC-102, review F-09).
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        author_kind: {type: string, enum: [customer, support_team]}
+        body: {type: string}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    CustomerMessageEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/CustomerMessage'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    CustomerMessageListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/CustomerMessage'}
+        meta: {$ref: '#/components/schemas/CursorMeta'}
+    CustomerHistoryEvent:
+      type: object
+      additionalProperties: false
+      required: [id, event_type, from_status, to_status, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        event_type: {type: string, enum: [created, status_changed]}
+        from_status:
+          oneOf:
+            - $ref: '#/components/schemas/TicketStatus'
+            - type: 'null'
+        to_status: {$ref: '#/components/schemas/TicketStatus'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    CustomerHistoryListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/CustomerHistoryEvent'}
+        meta: {$ref: '#/components/schemas/CursorMeta'}
+    FeedbackRequest:
+      type: object
+      required: [rating]
+      additionalProperties: false
+      properties:
+        rating: {type: integer, minimum: 1, maximum: 5}
+        comment: {$ref: '#/components/schemas/FeedbackComment'}
+    Feedback:
+      type: object
+      additionalProperties: false
+      required: [rating, created_at]
+      properties:
+        rating: {type: integer, minimum: 1, maximum: 5}
+        comment: {type: [string, 'null']}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    FeedbackEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Feedback'}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- conversations
+    Conversation:
+      type: object
+      additionalProperties: false
+      required: [id, status, created_at, last_message_at, resumable, ticket]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        status: {$ref: '#/components/schemas/ConversationStatus'}
+        title: {type: [string, 'null'], description: First customer message, truncated for display by the client only.}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        last_message_at: {$ref: '#/components/schemas/Timestamp'}
+        resumable: {type: boolean, description: True only for the latest active conversation (Q-028).}
+        ticket:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [id, reference, status]
+              properties:
+                id: {$ref: '#/components/schemas/Uuid'}
+                reference: {type: string}
+                status: {$ref: '#/components/schemas/TicketStatus'}
+            - type: 'null'
+    ConversationEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Conversation'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    ConversationListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/Conversation'}
+        meta: {$ref: '#/components/schemas/PageMeta'}
+    ChatMessageRequest:
+      type: object
+      required: [content]
+      additionalProperties: false
+      properties:
+        content: {$ref: '#/components/schemas/ChatBody'}
+    ChatSource:
+      type: object
+      additionalProperties: false
+      required: [available, article_id, title]
+      properties:
+        available: {type: boolean, description: false when the cited article was deleted (DEC-118).}
+        article_id: {type: [string, 'null'], format: uuid}
+        title: {type: [string, 'null'], description: Live article title; null when unavailable.}
+    ChatMessage:
+      type: object
+      additionalProperties: false
+      required: [id, sender, content, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        sender: {type: string, enum: [customer, assistant, system_fallback]}
+        kind:
+          type: [string, 'null']
+          enum: [answer, cannot_verify, fallback, null]
+          description: Assistant/system messages only.
+        content: {type: string, description: Plain text; render escaped (DEC-055).}
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/ChatSource'}
+        offer_escalation: {type: boolean}
+        offer_ticket: {type: boolean}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    ChatMessageListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/ChatMessage'}
+        meta: {$ref: '#/components/schemas/CursorMeta'}
+    ChatExchangeEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [customer_message, assistant_message, conversation]
+          properties:
+            customer_message: {$ref: '#/components/schemas/ChatMessage'}
+            assistant_message: {$ref: '#/components/schemas/ChatMessage'}
+            conversation: {$ref: '#/components/schemas/Conversation'}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+    # ---------- knowledge
+    CreateArticleRequest:
+      type: object
+      required: [title, content]
+      additionalProperties: false
+      properties:
+        title: {$ref: '#/components/schemas/ArticleTitle'}
+        content: {$ref: '#/components/schemas/ArticleContent'}
+        category_id: {type: [string, 'null'], format: uuid}
+    UpdateArticleRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        title: {$ref: '#/components/schemas/ArticleTitle'}
+        content: {$ref: '#/components/schemas/ArticleContent'}
+        category_id: {type: [string, 'null'], format: uuid}
+    ArticleSummary:
+      type: object
+      required: [id, title, category, state, publish_failed, indexing_started_at, slow, source_type, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        title: {type: string}
+        category:
+          oneOf:
+            - $ref: '#/components/schemas/CategoryRef'
+            - type: 'null'
+        state: {$ref: '#/components/schemas/ArticleState'}
+        publish_failed: {type: boolean, description: Draft whose first publish failed (DEC-142).}
+        indexing_started_at: {type: [string, 'null'], format: date-time}
+        slow: {type: boolean, description: Indexing for more than 2 minutes (ART_SLOW).}
+        source_type: {type: string, enum: [manual, upload_pdf, upload_txt]}
+        source_filename: {type: [string, 'null'], description: Display only.}
+        published_at: {type: [string, 'null'], format: date-time}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+    Article:
+      allOf:
+        - $ref: '#/components/schemas/ArticleSummary'
+        - type: object
+          required: [content, content_length]
+          properties:
+            content: {type: string}
+            content_length: {type: integer, description: Code points (for the editor counter, RSK-046).}
+            failure_reason:
+              type: [string, 'null']
+              enum: [timed_out, embedding_failed, internal, null]
+              description: Generic reason only; never stack traces.
+    ArticleEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Article'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    ArticleListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/ArticleSummary'}
+        meta: {$ref: '#/components/schemas/PageMeta'}
+    UploadRequest:
+      type: object
+      required: [file]
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          description: PDF or TXT, at most 5,242,880 bytes. Filename used for the draft title only, never as a path.
+        category_id: {type: string, format: uuid}
+
+    # ---------- notifications
+    Notification:
+      type: object
+      additionalProperties: false
+      required: [id, type, ticket_id, reference, created_at, read]
+      description: Type and reference only; the client builds the text (ASM-032). No bodies, names or subjects (DEC-044). Closed schema (DEC-165).
+      properties:
+        id: {$ref: '#/components/schemas/Uuid'}
+        type: {$ref: '#/components/schemas/NotificationType'}
+        ticket_id: {$ref: '#/components/schemas/Uuid'}
+        reference: {type: string}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        read: {type: boolean}
+    NotificationEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Notification'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    NotificationListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/Notification'}
+        meta:
+          allOf:
+            - $ref: '#/components/schemas/PageMeta'
+            - type: object
+              required: [unread_count]
+              properties:
+                unread_count: {type: integer, minimum: 0}
+    NotificationSummaryEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [unread_count, latest, server_time]
+          properties:
+            unread_count: {type: integer, minimum: 0}
+            latest:
+              type: array
+              maxItems: 5
+              items: {$ref: '#/components/schemas/Notification'}
+            server_time: {$ref: '#/components/schemas/Timestamp'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    UnreadCountEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [unread_count]
+          properties:
+            unread_count: {type: integer, minimum: 0}
+        meta: {$ref: '#/components/schemas/Meta'}
+    MarkReadRequest:
+      type: object
+      required: [read]
+      additionalProperties: false
+      properties:
+        read: {type: boolean, const: true}
+
+    # ---------- analytics (counts only, never rows; DEC-144, ASM-039)
+    TicketAnalyticsEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [total, open_backlog, in_progress, resolved, closed, computed_at]
+          properties:
+            total: {type: integer, minimum: 0}
+            open_backlog: {type: integer, minimum: 0, description: Every status except resolved and closed (BR-110).}
+            in_progress: {type: integer, minimum: 0}
+            resolved: {type: integer, minimum: 0}
+            closed: {type: integer, minimum: 0}
+            computed_at: {$ref: '#/components/schemas/Timestamp'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    ConversationAnalyticsEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [resolved_by_ai, escalated_to_human, computed_at]
+          properties:
+            resolved_by_ai: {type: integer, minimum: 0, description: Confirmed by the customer, no ticket (BR-111).}
+            escalated_to_human: {type: integer, minimum: 0}
+            computed_at: {$ref: '#/components/schemas/Timestamp'}
+        meta: {$ref: '#/components/schemas/Meta'}
+    SatisfactionAnalyticsEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [ratings_by_star, computed_at]
+          properties:
+            ratings_by_star:
+              type: object
+              required: ['1', '2', '3', '4', '5']
+              properties:
+                '1': {type: integer, minimum: 0}
+                '2': {type: integer, minimum: 0}
+                '3': {type: integer, minimum: 0}
+                '4': {type: integer, minimum: 0}
+                '5': {type: integer, minimum: 0}
+            computed_at: {$ref: '#/components/schemas/Timestamp'}
+        meta: {$ref: '#/components/schemas/Meta'}
+
+# Changelog
+# | Version | Date       | Change        | Author         |
+# | 0.1     | 2026-12-26 | Initial draft (Phase 5 parallel drafting, DEC-119); folds in phase-4-architect-final-review "API and data additions" 1-10 and DEC-140..DEC-144, DEC-121, DEC-127 | Technical Lead |
+# | 0.2     | 2026-12-26 | Phase 5 review fixes: analytics 403 for agent/customer, 404 other org (DEC-162, Architect F-01, QA F-02); chat 429 storage marked pending DEC-161, code CHAT_RATE_LIMITED (DEC-168); customer history classification (DEC-164); customer-family, notification and lookup response schemas closed (DEC-165); Cache-Control no-store (DEC-167); categories GET open to customers, notifications to any member (F-06); staff ticket create lists both 404 bodies (F-15); DEC-150 fallback noted; source_refs and reviewed_by updated | Technical Lead |
+# | 1.0-rc  | 2026-12-26 | Status In Review. User decisions DEC-169/DEC-170 applied: DEC-161 chat throttle behaviour (not stored, no AI call, text kept); DEC-149 values written into the lookup, invitation and password-change operations; F-09 reset-confirm limit (10/IP/h, progressive); DEC-150 field approved, absence for non-matching callers is tested | Technical Lead |
